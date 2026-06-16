@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="ja">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>WebRTC P2P Camera</title>
+        <style>
+            :root {
+                --background: rgb(47, 47, 47);
+                --maincolor: rgb(76, 118, 255);
+                --subcolor: rgb(0, 119, 255);
+                --hovercolor: rgb(232, 242, 255);
+            }
+
+            * {
+                margin: 20px;
+                padding: 0;
+                border: border-box;
+                background-color: var(--background);
+                background: var(--background);
+                color: white;
+            }
+
+            header {
+                margin: clamp(10px, 20px, 32px);
+                font-family: "Shippori Mincho";
+                color: var(--maincolor);
+                display: flex;
+                flex-wrap: wrap;
+            }
+            
+            h1 {
+                font-size: clamp(16px, 32px, 56px);
+                color: var(--maincolor);
+            }
+
+            h4 {
+                margin: clamp(10px, 16px, 22px);
+                font-size: clamp(12px, 20px, 32px);
+            }
+
+            #button-group {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 10px;
+                width: 100%;
+                max-width: 600px;
+                margin: 0 auto;
+                padding: 10px;
+            }
+
+            #button-group button {
+                flex: 1 1 180px;
+                min-width: 140px;
+                padding: 12px 16px;
+                font-size: 1rem;
+                background-color: var(--subcolor);
+                border-radius: 20px;
+                transition: background-color 0.2s ease, color 0.2s ease;
+            }
+
+            #button-group button:hover {
+                background-color: var(--hovercolor);
+                color: var(--subcolor);
+            }
+
+            #connections {
+                gap: 20px;
+            }
+
+            #connection {
+                gap: 20px;
+            }
+
+            #connection textarea {
+                display: flex;
+                flex-wrap: wrap;
+                width: 60%;
+                min-height: 180px;
+                max-height: 320px;
+                padding: 12px;
+                font-size: 0.95rem;
+                background-color: var(--hovercolor);
+                color: var(--background);
+            }
+
+            #messageInput {
+                width: 50%;
+                min-height: 50px;
+                max-height: 100px;
+                font-size: 0.95rem;
+                background-color: var(--hovercolor);
+                color: var(--background);
+            }
+
+            #messageInput::placeholder {
+                color: var(--background);
+            }
+
+            #sendButton {
+                transition: background-color 0.2s ease, color 0.2s ease;
+                width: 100px;
+                min-height: 50px;
+                max-height: 100px;
+                background-color: var(--background);
+                color: var(--hovercolor);
+            }
+
+            #sendButton:hover {
+                background-color: var(--hovercolor);
+                color: var(--background);
+            }
+        </style>
+    </head>
+    <body>
+        <header>
+            <h1>ZOOOM</h1>
+            <h4>WebRTC P2P Camera</h4>
+            <div id="button-group">
+                <button id="startButton">カメラを開始</button>
+                <button id="createOfferButton">Offerを作る</button>
+                <button id="setRemoteButton">相手の情報を参照</button>
+                <button id="muteButton">ミュート</button>
+                <button id="stopCameraButton">カメラを止める</button>
+            </div>
+        </header>
+
+        <h2>ちょこログ</h2>
+        <div id="onelog"></div>
+
+        <div id="connections">
+            <h2 >接続情報</h2>
+            <div id="connection">
+                <p>自分</p>
+                <textarea id="localSdp" readonly></textarea>
+                <p>相手</p>
+                <textarea id="remoteSdp"></textarea>
+            </div>
+        </div>
+
+        <div id="video-group">
+            <video id="localVideo" autoplay playsinline muted style="transform: scaleX(-1)";></video>
+            <video id="remoteVideo" autoplay playsinline style="transform: scaleX(-1)";></video>
+        </div>
+
+
+        <h2>チャット</h2>
+        <div id="chat-section">
+            <input id="messageInput" type="text" spaceholder="メッセージ">
+            <button id="sendButton">送信</button>
+        </div>
+
+        <h2>ログ</h2>
+        <div id="log"></div>
+    
+        <script>
+            const onelog = document.getElementById("onelog");
+            const startButton = document.getElementById("startButton");
+            const stopCameraButton = document.getElementById("stopCameraButton");
+            const createOfferButton = document.getElementById("createOfferButton");
+            const setRemoteButton = document.getElementById("setRemoteButton");
+            const localSdp = document.getElementById("localSdp");
+            const remoteSdp = document.getElementById("remoteSdp");
+            const localVideo = document.getElementById("localVideo");
+            const remoteVideo = document.getElementById("remoteVideo");
+            const log = document.getElementById("log");
+            const connections = document.getElementById("connections");
+            const muteButton = document.getElementById("muteButton");
+
+            const sendButton = document.getElementById("sendButton");
+            const messageInput = document.getElementById("messageInput");
+
+            const peer = new RTCPeerConnection();
+            let channel;
+            let localStream;
+
+            function addLog(text) {
+                const div = document.createElement("div");
+                div.textContent = text;
+                log.insertBefore(div, log.firstChild);
+                log.scrollTop = 0;
+                onelog.textContent = text;
+            };
+
+            function setupChannel(){
+                console.log("after handler set:", channel.readyState);
+                channel.onopen = () => {
+                    addLog("Datachannelが開かれました。通信可能です。")
+                    connections.style.display = "none";
+                };
+                channel.onmessage = (event) => {
+                    addLog("相手: " + event.data);
+                }
+            };
+
+            function waitIceGatheringComplete(){
+                return new Promise((resolve) => {
+                    if (peer.iceGatheringState === "complete"){
+                        resolve();
+                        return;
+                    }
+
+                    peer.onicegatheringstatechange = () => {
+                        if (peer.iceGatheringState === "complete") {
+                            resolve();
+                        }
+                    }
+                })
+            };
+
+            peer.ontrack = (event) => {
+                remoteVideo.srcObject = event.streams[0];
+                addLog("カメラ通信を受け取りました。");
+            };
+
+            peer.ondatachannel = (event) => {
+                channel = event.channel;
+                setupChannel();
+                addLog("DataChannelを受け取りました。");
+            };
+
+            createOfferButton.onclick = async () => {
+                channel = peer.createDataChannel("video&chat");
+                addLog("DataChannelを作成しました: " + channel.label);
+                setupChannel();
+
+                const offer = await peer.createOffer();
+                await peer.setLocalDescription(offer);
+                await waitIceGatheringComplete();
+
+                localSdp.value = JSON.stringify(peer.localDescription);
+
+                addLog("Offerを作りました。相手にコピーしてください。");
+            };
+
+            setRemoteButton.onclick = async () => {
+                const description = JSON.parse(remoteSdp.value);
+                await peer.setRemoteDescription(description);
+
+                try {
+                    if (description.type === "offer"){
+                        const answer = await peer.createAnswer();
+                        await peer.setLocalDescription(answer);
+                        await waitIceGatheringComplete();
+
+                        localSdp.value = JSON.stringify(peer.localDescription);
+                        addLog("Answerを作りました。相手にコピーしてください。");
+                    } else if (description.type === "answer") {
+                        addLog("Answerを読み込みました。接続を待ちます。");
+                    }
+                    addLog("相手の接続状況を読み込みました。")
+                } catch (error) {
+                    console.log("offerでもanswerでもありません。やり直して下さい。");
+                    console.log(error);
+                }
+            };
+
+            startButton.onclick = async () => {
+                try {
+                    localStream = await navigator.mediaDevices.getUserMedia({
+                        video:true,
+                        audio:true
+                    });
+
+                    localVideo.srcObject = localStream;
+
+                    localStream.getTracks().forEach((track) => {
+                        peer.addTrack(track, localStream);
+                    }) ;
+
+                    addLog("カメラ映像を取得しました。");
+                } catch (error) {
+                    addLog("カメラを取得できませんでした: " + error.message);
+                }
+            };
+
+            muteButton.onclick = () => {
+                if (!localStream){
+                    addLog("まだマイクとカメラがOFFです。");
+                    return;
+                }
+                
+                const AudioTracks = localStream.getAudioTracks();
+
+                if (AudioTracks.length === 0){
+                    addLog("音声トラックがありません。");
+                    return;
+                }
+
+                const AudioTrack = AudioTracks[0];
+                AudioTrack.enabled = !AudioTrack.enabled;
+
+                if (AudioTrack.enabled){
+                    muteButton.textContent = "マイクをミュート";
+                    addLog("マイクをオンにしました。");
+                    return;
+                } else {
+                    muteButton.textContent = "ミュートを解除";
+                    addLog("マイクをミュートしました。");
+                    return;
+                }
+
+            };
+
+            stopCameraButton.onclick = () => {
+                if (!localStream){
+                    addLog("まだマイクとカメラがOFFです。");
+                    return;
+                }
+
+                localStream.getTracks().forEach((track) => {
+                    track.stop();
+                });
+
+                localVideo.srcObject = null;
+                addLog("カメラとマイクを停止しました。");
+                return;
+            };
+
+            messageInput.onkeydown = (event) => {
+                if (event.key === "Enter"){
+                    sendButton.click();
+                }
+            };
+
+            sendButton.onclick = async () => {
+                const text = messageInput.value;
+
+                if (!channel || channel.readyState !== "open"){
+                    addLog("まだ接続されていません。");
+                    return;
+                }
+                
+                channel.send(text);
+                addLog("自分: " + text);
+                messageInput.value = "";
+            };
+        </script>
+    </body>
+</html>

@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>Zooom</title>
+<style>
+body { font-family: sans-serif; margin: 20px; }
+video { width: 45%; max-width: 480px; background: #222; margin: 4px; }
+input, button { font-size: 16px; margin: 4px; padding: 6px; }
+#log { height: 220px; overflow-y: auto; border: 1px solid #ccc; padding: 8px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>Zooom</h1>
+
+<p>
+Worker URL
+<input id="workerUrl" size="70" value="https://zoom-api.kmc2303.workers.dev">
+</p>
+
+<p>
+部屋ID <input id="room" value="room1">
+名前 <input id="name" value="user1">
+</p>
+
+<p>
+<button onclick="startCamera()">カメラ開始</button>
+<button onclick="receiver()">受信側</button>
+<button onclick="caller()">発信側</button>
+<button onclick="hangup()">切断</button>
+</p>
+
+<h2>自分</h2>
+<video id="local" autoplay muted playsinline></video>
+
+<h2>相手</h2>
+<video id="remote" autoplay playsinline></video>
+
+<h2>ログ</h2>
+<div id="log"></div>
+
+<script>
+let localStream;
+let pc;
+let timer;
+let lastId = 0;
+let sessionId = null;
+
+const localVideo = document.getElementById("local");
+const remoteVideo = document.getElementById("remote");
+const logArea = document.getElementById("log");
+
+function log(s) {
+  const div = document.createElement("div");
+  div.textContent = "[" + new Date().toLocaleTimeString() + "] " + s;
+  logArea.appendChild(div);
+  logArea.scrollTop = logArea.scrollHeight;
+}
+
+function api() {
+  return document.getElementById("workerUrl").value.trim().replace(/\/$/, "");
+}
+
+function room() {
+  return document.getElementById("room").value.trim();
+}
+
+function name() {
+  return document.getElementById("name").value.trim();
+}
+
+function newSessionId() {
+  return Date.now() + "-" + Math.random().toString(16).slice(2);
+}
+
+async function startCamera() {
+  if (localStream) return;
+
+  localStream = await navigator.mediaDevices.getUserMedia({
+    video: true,
+    audio: true
+  });
+
+  localVideo.srcObject = localStream;
+  log("カメラとマイクを開始しました");
+}
+
+function createPc() {
+  pc = new RTCPeerConnection({
+    iceServers: [
+      { urls: "stun:stun.l.google.com:19302" }
+    ]
+  });
+
+  for (const track of localStream.getTracks()) {
+    pc.addTrack(track, localStream);
+  }
+
+  pc.ontrack = e => {
+    remoteVideo.srcObject = e.streams[0];
+    log("相手の映像または音声を受信しました");
+  };
+
+  pc.onicecandidate = e => {
+    if (e.candidate) {
+      send("ice", e.candidate).catch(err => log("ICE送信エラー: " + err.message));
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    log("接続状態: " + pc.connectionState);
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    log("ICE状態: " + pc.iceConnectionState);
+  };
+}
+
+async function send(type, payload) {
+  const res = await fetch(api() + "/signal", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      room: room(),
+      sender: name(),
+      sessionId,
+      type,
+      payload
+    })
+  });
+
+  if (!res.ok) {
+    throw new Error(await res.text());
+  }
+}
+
+async function clearRoom() {
+  const res = await fetch(api() + "/clear", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ room: room() })
+  });
+
+  if (!res.ok) {
+    throw new Error(await res.text());
+  }
+
+  const data = await res.json();
+  lastId = 0;
+  log("古いシグナルを削除しました: " + data.deleted);
+}
+
+function startPolling() {
+  if (timer) return;
+
+  timer = setInterval(async () => {
+    try {
+      let url = api()
+        + "/signals?room=" + encodeURIComponent(room())
+        + "&receiver=" + encodeURIComponent(name())
+        + "&after=" + lastId;
+
+      if (sessionId) {
+        url += "&sessionId=" + encodeURIComponent(sessionId);
+      }
+
+      const res = await fetch(url);
+      const data = await res.json();
+
+      for (const s of data.signals) {
+        lastId = Math.max(lastId, s.id);
+        await handleSignal(s);
+      }
+    } catch (e) {
+      log("ポーリングエラー: " + e.message);
+    }
+  }, 1000);
+
+  log("ポーリング開始");
+}
+
+async function handleSignal(s) {
+  if (!pc) return;
+
+  if (s.type === "offer" && sessionId === null) {
+    sessionId = s.sessionId;
+    log("sessionIdを採用: " + sessionId);
+  }
+
+  if (s.sessionId && sessionId && s.sessionId !== sessionId) {
+    log("別sessionIdを無視: " + s.sessionId);
+    return;
+  }
+
+  if (s.type === "offer") {
+    if (pc.signalingState !== "stable") {
+      log("Offerを無視: " + pc.signalingState);
+      return;
+    }
+
+    await pc.setRemoteDescription(s.payload);
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await send("answer", pc.localDescription);
+
+    log("Offerを受信しAnswerを送信しました");
+    return;
+  }
+
+  if (s.type === "answer") {
+    if (pc.signalingState === "have-local-offer") {
+      await pc.setRemoteDescription(s.payload);
+      log("Answerを受信しました");
+    } else {
+      log("Answerを無視: " + pc.signalingState);
+    }
+    return;
+  }
+
+  if (s.type === "ice") {
+    if (!pc.remoteDescription) return;
+
+    try {
+      await pc.addIceCandidate(s.payload);
+    } catch (e) {
+      log("ICE追加エラー: " + e.message);
+    }
+  }
+}
+
+async function receiver() {
+  if (pc) {
+    log("すでに接続処理中です");
+    return;
+  }
+
+  await startCamera();
+
+  sessionId = null;
+  lastId = 0;
+
+  createPc();
+  startPolling();
+
+  log("受信側として待機します");
+}
+
+async function caller() {
+  if (pc) {
+    log("すでに接続処理中です");
+    return;
+  }
+
+  await startCamera();
+
+  sessionId = newSessionId();
+  lastId = 0;
+
+  await clearRoom();
+
+  createPc();
+  startPolling();
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await send("offer", pc.localDescription);
+
+  log("Offerを送信しました: " + sessionId);
+}
+
+function hangup() {
+  if (timer) clearInterval(timer);
+  timer = null;
+
+  if (pc) pc.close();
+  pc = null;
+
+  remoteVideo.srcObject = null;
+  lastId = 0;
+  sessionId = null;
+
+  log("切断しました");
+}
+</script>
+</body>
+</html>

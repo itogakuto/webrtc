@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"> 
+    <title>WebRTC P2P Chat</title>
+</head>
+<body>
+    <h1>WebRTC P2P Chat</h1>
+    <p>このページを2つ開いて、ブラウザ同士をP2P接続します。</p>
+    <button id="createOfferButton">Offerを作る</button>
+
+    <h2>自分の接続情報</h2>
+    <textarea id="localSdp" rows="10" cols="80" readonly></textarea>
+    <br>
+
+    <h2>相手の接続情報</h2>
+    <textarea id="remoteSdp" rows="10" cols="80"></textarea>
+    <br>
+    <button id="setRemoteButton">相手の情報を読み込む</button>
+
+    <h2>チャット</h2>
+    <input id="messageInput" type="text" placeholder="メッセージ">
+    <button id="sendButton">送信</button>
+
+    <h2>ログ</h2>
+    <div id="log" style="border: 1px solid #888; padding: 8px; height: 160px; overflow-y: auto;"></div>
+
+    <script>
+        console.log("WebRTCアプリを開始しました");
+        const createOfferButton = document.getElementById("createOfferButton");
+        const setRemoteButton = document.getElementById("setRemoteButton");
+        const localSdp = document.getElementById("localSdp");
+        const remoteSdp = document.getElementById("remoteSdp");
+
+        const log = document.getElementById("log");
+
+        const messageInput = document.getElementById("messageInput");
+        const sendButton = document.getElementById("sendButton");
+
+        const peer = new RTCPeerConnection();
+        let channel;
+
+        function addLog(text){
+            const div = document.createElement("div");
+            div.textContent = text;
+            log.appendChild(div);
+            log.scrollTop = log.scrollHeight;
+        }
+
+        function setupChannel() {
+            addLog("setupChannel");
+            console.log("after handler set:", channel.readyState);
+            channel.onopen = () => {
+                addLog("DataChannelが開きました。チャットできます。");
+            };
+            channel.onmessage = (event) => {
+                addLog("相手: " + event.data);
+            };
+        }
+
+        function waitIceGatheringComplete() {
+            return new Promise((resolve) => {
+                if (peer.iceGatheringState === "complete") {
+                    resolve();
+                    return;
+                }
+
+                peer.onicegatheringstatechange = () => {
+                    if (peer.iceGatheringState === "complete") {
+                        resolve();
+                    }
+                };
+            });
+        }
+
+        peer.ondatachannel = (event) => {
+            channel = event.channel;
+            setupChannel();
+            addLog("DataChannelを受け取りました。");
+        };
+
+        createOfferButton.onclick = async () => {
+            channel = peer.createDataChannel("chat");
+            addLog("DataChannel を作成しました: " + channel.label);
+            setupChannel();
+
+            const offer = await peer.createOffer();
+            await peer.setLocalDescription(offer);
+            await waitIceGatheringComplete();
+
+            localSdp.value = JSON.stringify(peer.localDescription);
+
+            addLog("Offerを作りました。相手にコピーしてください。");
+        };
+
+        setRemoteButton.onclick = async () => {
+            const description = JSON.parse(remoteSdp.value);
+            await peer.setRemoteDescription(description);
+
+            if (description.type === "offer") {
+                const answer = await peer.createAnswer();
+                await peer.setLocalDescription(answer);
+                await waitIceGatheringComplete();
+
+                localSdp.value = JSON.stringify(peer.localDescription);
+                addLog("Answerを作りました。相手にコピーしてください。");
+            }
+            else {
+                addLog("Answerを読み込みました。接続を待ちます。");
+            }
+
+            addLog("相手の接続情報を読み込みました。");
+        };
+
+        sendButton.onclick = async () => {
+            const text = messageInput.value;
+
+            if (!channel || channel.readyState !== "open") {
+                addLog("まだ接続されていません。");
+                return;
+            }
+
+            channel.send(text);
+            addLog("自分: " + text);
+            messageInput.value = "";
+        };
+
+        console.log(createOfferButton);
+        console.log(setRemoteButton);
+        console.log(localSdp);
+        console.log(remoteSdp);
+
+        console.log(peer);
+    </script>
+</body>
+</html>
